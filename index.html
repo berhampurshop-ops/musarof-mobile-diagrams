@@ -672,15 +672,16 @@
         }
 
         // --- AI Logic ---
-        let aiConfig = { modelName: "gemini-1.5-flash", apiKeys:[] };
+        let aiConfig = { provider: "gemini", modelName: "gemini-1.5-flash", apiKeys:[] };
         let availableAICategories =[];
         let activePrompt = ""; 
         let activeMode = "gemini";
         aiConfigDoc.onSnapshot(doc => {
             if (doc.exists) {
                 const data = doc.data();
+                if (data.provider === "openai" || data.provider === "gemini") aiConfig.provider = data.provider;
                 if (data.modelName) aiConfig.modelName = data.modelName;
-                if (data.apiKeys && Array.isArray(data.apiKeys)) aiConfig.apiKeys = data.apiKeys.filter(k => k.trim() !== "");
+                if (data.apiKeys && Array.isArray(data.apiKeys)) aiConfig.apiKeys = data.apiKeys.filter(k => typeof k === "string" && k.trim() !== "");
             }
         });
         aiCategoriesCollection.orderBy('order').onSnapshot(snapshot => {
@@ -725,54 +726,102 @@
             document.getElementById('ai-result-area').innerHTML = '';
             document.getElementById('ai-input').value = '';
         }
+        function escapeAIOutput(value) {
+            return String(value || '').replace(/[&<>"']/g, ch => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[ch]));
+        }
+        function formatAIOutput(value) {
+            return escapeAIOutput(value)
+                .replace(/\*\*(.*?)\*\*/g, '<b>$1</b>')
+                .replace(/\n/g, '<br>');
+        }
+
         window.processAIRequest = async function() {
             const input = document.getElementById('ai-input').value.trim();
             const resultArea = document.getElementById('ai-result-area');
             if (!input) { alert("দয়া করে কিছু লিখুন"); return; }
+
             resultArea.innerHTML = '';
             resultArea.style.display = 'block';
             resultArea.innerHTML = '<div class="spinner" style="width:20px;height:20px;border-width:2px;"></div><p style="text-align:center;margin:5px 0;font-size:12px;">AI উত্তর খুঁজছে...</p>';
+
+            // Keep the existing offline/local prompt lookup unchanged in behavior.
             if (activeMode === 'local') {
                 setTimeout(() => {
                     const lines = activePrompt.split('\n');
                     const lowerInput = input.toLowerCase();
                     const matches = lines.filter(line => line.toLowerCase().includes(lowerInput) && line.trim() !== "");
                     if (matches.length > 0) {
-                        const formatted = matches.map(m => { const parts = m.split('='); if(parts.length > 1) return `<b>${parts[0].trim()}</b> = ${parts.slice(1).join('=').trim()}`; return m; }).join('<br><hr style="margin:5px 0;border-top:1px solid #eee;">');
+                        const formatted = matches.map(m => {
+                            const parts = m.split('=');
+                            if (parts.length > 1) return `<b>${escapeAIOutput(parts[0].trim())}</b> = ${escapeAIOutput(parts.slice(1).join('=').trim())}`;
+                            return escapeAIOutput(m);
+                        }).join('<br><hr style="margin:5px 0;border-top:1px solid #eee;">');
                         resultArea.innerHTML = `<span style="color:#333;">${formatted}</span>`;
-                    } else { resultArea.innerHTML = `<span style="color:red;">ডাটাবেসে কোনো তথ্য পাওয়া যায়নি।</span>`; }
+                    } else {
+                        resultArea.innerHTML = `<span style="color:red;">ডাটাবেসে কোনো তথ্য পাওয়া যায়নি।</span>`;
+                    }
                 }, 500);
                 return;
             }
-            if (aiConfig.apiKeys.length === 0) { alert("অ্যাডমিন প্যানেল থেকে কোনো API Key সেট করা হয়নি।"); return; }
-            const finalPrompt = `${activePrompt}\n\nUser Question/Input: ${input}`;
-            async function fetchWithRotation() {
+
+            try {
+                const selectedProvider = activeMode === 'openai' ? 'openai' : (aiConfig.provider || 'gemini');
+                if (selectedProvider === 'openai') {
+                    if (!auth.currentUser) throw new Error('প্রথমে Musarof Mobile অ্যাপে লগইন করুন।');
+                    const firebaseToken = await auth.currentUser.getIdToken();
+                    const response = await fetch('/api/ai', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': `Bearer ${firebaseToken}`
+                        },
+                        body: JSON.stringify({
+                            input: input,
+                            prompt: activePrompt || 'You are a helpful assistant for Musarof Mobile.',
+                            model: aiConfig.modelName || 'gpt-4.1-mini'
+                        })
+                    });
+                    const payload = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(payload.error || `AI request failed (${response.status})`);
+                    if (!payload.answer) throw new Error('AI থেকে উত্তর পাওয়া যায়নি।');
+                    resultArea.innerHTML = `<span style="font-weight:400;color:#333;">${formatAIOutput(payload.answer)}</span>`;
+                    return;
+                }
+
+                // Existing Gemini API-key rotation remains available.
+                if (!aiConfig.apiKeys || aiConfig.apiKeys.length === 0) {
+                    throw new Error("অ্যাডমিন প্যানেল থেকে Gemini API Key সেট করা হয়নি।");
+                }
+                const finalPrompt = `${activePrompt || 'You are a helpful assistant for Musarof Mobile.'}\n\nUser Question/Input: ${input}`;
+                let data = null;
                 let lastError = null;
-                for (let i = 0; i < aiConfig.apiKeys.length; i++) {
-                    const apiKey = aiConfig.apiKeys[i];
-                    const url = `https://generativelanguage.googleapis.com/v1beta/models/${aiConfig.modelName}:generateContent?key=${apiKey}`;
+                for (const apiKey of aiConfig.apiKeys) {
                     try {
-                        const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ "contents": [{ "parts": [{ "text": finalPrompt }] }] }) });
+                        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(aiConfig.modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+                        const response = await fetch(url, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ contents: [{ parts: [{ text: finalPrompt }] }] })
+                        });
                         if (response.status === 429) continue;
-                        if (!response.ok) throw new Error(`API Error`);
-                        const data = await response.json();
-                        return data;
+                        if (!response.ok) {
+                            const errorBody = await response.json().catch(() => ({}));
+                            throw new Error(errorBody.error?.message || 'Gemini API request failed');
+                        }
+                        data = await response.json();
+                        break;
                     } catch (error) { lastError = error; }
                 }
-                throw lastError || new Error("All Keys exhausted");
-            }
-            try {
-                const data = await fetchWithRotation();
-                if (data.candidates && data.candidates[0].content && data.candidates[0].content.parts) {
-                    const text = data.candidates[0].content.parts[0].text.trim();
-                    const formattedText = text.replace(/\*\*(.*?)\*\*/g, '<b>$1</b>');
-                    resultArea.innerHTML = `<span style="font-weight:400; color:#333;">${formattedText}</span>`;
-                } else { throw new Error("No data found"); }
+                const answer = data?.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('\n').trim();
+                if (!answer) throw lastError || new Error('Gemini থেকে উত্তর পাওয়া যায়নি।');
+                resultArea.innerHTML = `<span style="font-weight:400;color:#333;">${formatAIOutput(answer)}</span>`;
             } catch (error) {
-                console.error("Final AI Error:", error);
-                resultArea.innerHTML = `<span style="color:red; font-size:12px;">সার্ভার ব্যস্ত অথবা লিমিট শেষ।</span>`;
+                console.error('AI request error:', error);
+                resultArea.innerHTML = `<span style="color:red;font-size:12px;">${escapeAIOutput(error.message || 'AI সার্ভারে সমস্যা হয়েছে।')}</span>`;
             }
-        }
+        };
 
         function getVideoHtml(url) {
             const ytRegExp = /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|&v=)([^#&?]*).*/;
