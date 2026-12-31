@@ -17,7 +17,7 @@ module.exports = async function handler(req, res) {
   }
 
   const authHeader = req.headers.authorization || '';
-  const tokenMatch = authHeader.match(/^Bearer\\s+(.+)$/i);
+  const tokenMatch = authHeader.match(/^Bearer\s+(.+)$/i);
   if (!tokenMatch) {
     return res.status(401).json({ error: 'প্রথমে Musarof Mobile অ্যাপে লগইন করুন।' });
   }
